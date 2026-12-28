@@ -4,7 +4,11 @@ name: 回收名單每日看門狗
 
 on:
   schedule:
-    - cron: "37 22 * * *"   # UTC 22:37 = 台北 06:37（避開整點尖峰，排程更準時）
+    # GitHub 的排程是排隊執行，實測常延後 2～4 小時、偶爾更久。
+    # 所以提早排、排三個時段；當天（台北日期）已經跑過，後面的時段會自動跳過。
+    - cron: "17 17 * * *"   # UTC 17:17 = 台北 01:17（主要時段）
+    - cron: "47 19 * * *"   # UTC 19:47 = 台北 03:47（備援）
+    - cron: "37 22 * * *"   # UTC 22:37 = 台北 06:37（備援，原本的時段）
   workflow_dispatch: {}      # 可手動執行測試
 
 permissions:
@@ -18,7 +22,21 @@ jobs:
       - name: 取出 repo
         uses: actions/checkout@v5
 
+      - name: 今天跑過了嗎（排程才檢查；手動執行一律照跑）
+        id: today
+        run: |
+          today=$(TZ=Asia/Taipei date +%F)
+          last=$(python3 -c "import json;print(json.load(open('data/recall_list.json',encoding='utf-8'))['meta'].get('pipeline_last_run','')[:10])" 2>/dev/null || true)
+          echo "台北今天：$today　上次執行：$last"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$last" = "$today" ]; then
+            echo "✅ 今天已經跑過，這個備援時段跳過"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 檔案齊全檢查（缺什麼直接告訴你）
+        if: steps.today.outputs.skip != 'true'
         run: |
           missing=0
           for f in update_recall.py data/recall_list.json app.js; do
@@ -28,11 +46,13 @@ jobs:
           exit $missing
 
       - name: 驗證名單＋偵測官方新公告
+        if: steps.today.outputs.skip != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 update_recall.py
 
       - name: 提交狀態檔（alert / seen）
+        if: steps.today.outputs.skip != 'true'
         run: |
           git config user.name "recall-watchdog"
           git config user.email "actions@users.noreply.github.com"
@@ -40,7 +60,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "無變化，不需提交"
           else
-            git commit -m "watchdog: $(date -u +%F)"
+            git commit -m "watchdog: $(TZ=Asia/Taipei date +%F)"
             git pull --rebase origin main   # 先拉再推：避免與你手動 commit 撞車
             git push
             echo "✅ 已推送；GitHub Pages 會自動重建（約 1 分鐘內上線，免 purge、免 CDN 快取煩惱）"
